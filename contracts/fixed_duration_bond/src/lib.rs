@@ -16,6 +16,9 @@ pub const MIN_BOND_DURATION: u64 = 1;
 /// Maximum bond duration in seconds (365 days = 31_536_000 seconds).
 pub const MAX_BOND_DURATION: u64 = credence_math::SECONDS_PER_YEAR;
 
+/// Maximum creation fee in basis points (1_000 bps = 10%).
+pub const MAX_FEE_BPS: u32 = 1_000;
+
 /// Fixed-point denominator for basis-point calculations.
 const BPS_DENOMINATOR: i128 = 10_000;
 
@@ -151,6 +154,12 @@ fn require_valid_penalty_bps(e: &Env, bps: u32) {
     }
 }
 
+fn require_valid_fee_bps(e: &Env, bps: u32) {
+    if bps > MAX_FEE_BPS {
+        panic_with_error!(e, ContractError::InvalidFeeBps);
+    }
+}
+
 fn require_admin(e: &Env, caller: &Address) {
     credence_errors::require_admin!(e, caller, DataKey::Admin);
 }
@@ -201,7 +210,7 @@ impl FixedDurationBond {
     pub fn set_fee_config(e: Env, admin: Address, treasury: Address, fee_bps: u32) {
         bump_instance_ttl(&e);
         require_admin(&e, &admin);
-        require_valid_penalty_bps(&e, fee_bps);
+        require_valid_fee_bps(&e, fee_bps);
         e.storage()
             .instance()
             .set(&DataKey::FeeConfig, &FeeConfig { treasury, fee_bps });
@@ -299,6 +308,7 @@ impl FixedDurationBond {
         } else {
             (0, amount)
         };
+        require_positive_amount(&e, net_amount);
 
         // Effects: write state BEFORE external calls (CEI).
         if fee > 0 {
@@ -1367,11 +1377,70 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "HostError: Error(Contract, #211)")]
+    fn test_fee_bps_at_max_allowed() {
+        let (e, admin, _token, client) = setup();
+        let treasury = Address::generate(&e);
+        client.set_fee_config(&admin, &treasury, &MAX_FEE_BPS);
+        assert_eq!(client.get_fee_config(), Some((treasury, MAX_FEE_BPS)));
+
+        let owner = Address::generate(&e);
+        let bond = client.create_bond(&owner, &1_000_i128, &86_400_u64);
+        assert_eq!(bond.amount, 900);
+    }
+
+    #[test]
+    fn test_fee_bps_one_above_max_rejected_with_invalid_fee_bps() {
+        let (e, admin, _token, client) = setup();
+        let treasury = Address::generate(&e);
+        let err = client
+            .try_set_fee_config(&admin, &treasury, &(MAX_FEE_BPS + 1))
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(
+            err,
+            soroban_sdk::Error::from_contract_error(ContractError::InvalidFeeBps as u32)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError: Error(Contract, #253)")]
     fn test_fee_bps_above_max_rejected() {
         let (e, admin, _token, client) = setup();
         let treasury = Address::generate(&e);
         client.set_fee_config(&admin, &treasury, &10_001_u32);
+    }
+
+    /// A legacy stored 100% fee config must not create a zero-net bond or write
+    /// fee/bond state before rejecting.
+    #[test]
+    fn test_zero_net_bond_rejected_before_state_write() {
+        let (e, _admin, _token, client) = setup();
+        let treasury = Address::generate(&e);
+        let owner = Address::generate(&e);
+        let contract_id = client.address.clone();
+        e.as_contract(&contract_id, || {
+            e.storage().instance().set(
+                &DataKey::FeeConfig,
+                &FeeConfig {
+                    treasury: treasury.clone(),
+                    fee_bps: 10_000,
+                },
+            );
+        });
+
+        let err = client
+            .try_create_bond(&owner, &1_i128, &86_400_u64)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(
+            err,
+            soroban_sdk::Error::from_contract_error(ContractError::InvalidBondAmount as u32)
+        );
+
+        e.as_contract(&contract_id, || {
+            assert!(!e.storage().persistent().has(&DataKey::Bond(owner.clone())));
+            assert!(!e.storage().instance().has(&DataKey::AccumulatedFees));
+        });
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
